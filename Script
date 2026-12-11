@@ -1,0 +1,397 @@
+/* ============================================================================
+   Oracle EBS R12 - Create a FOREIGN CURRENCY GL Journal Voucher from PL/SQL
+   (e.g. entered in USD, ledger currency PKR) and run Journal Import (GLLEZL).
+
+   Foreign currency columns in GL_INTERFACE:
+     CURRENCY_CODE                 - entered currency (USD)
+     ENTERED_DR / ENTERED_CR       - amounts in USD
+     USER_CURRENCY_CONVERSION_TYPE - 'Corporate', 'Spot', 'User', ...
+     CURRENCY_CONVERSION_DATE      - date used to pick the daily rate
+     CURRENCY_CONVERSION_RATE      - required only when type = 'User'
+     ACCOUNTED_DR / ACCOUNTED_CR   - PKR amounts; leave NULL and Journal
+                                     Import calculates them (entered * rate)
+
+   For any type other than 'User' a daily rate USD -> PKR must exist in
+   GL_DAILY_RATES for that type and date (GL > Setup > Currencies > Rates > Daily),
+   otherwise the lines are rejected with a conversion error.
+
+   Flow:
+     1. Initialise the apps context (user / GL responsibility)
+     2. Look up the ledger, journal source, journal category and data access set
+     3. Insert balanced lines into GL_INTERFACE (status = 'NEW')
+     4. Register the group in GL_INTERFACE_CONTROL
+     5. COMMIT (the concurrent program runs in another session)
+     6. Submit "Journal Import" (SQLGL / GLLEZL) via FND_REQUEST.SUBMIT_REQUEST
+     7. Wait for the request, then report the result / interface errors
+
+   Change the values in the "PARAMETERS" section before running.
+   Run as the APPS user.
+   ============================================================================ */   
+   
+--SET SERVEROUTPUT ON SIZE UNLIMITED
+
+DECLARE
+   -- ------------------------------------------------------------------ --
+   -- PARAMETERS - change these to match your instance
+   -- ------------------------------------------------------------------ --
+   c_user_name        CONSTANT VARCHAR2(100) := 'MURTAZA AHMAD';
+   c_resp_name        CONSTANT VARCHAR2(240) := 'General Ledger Super User Developers Diary';
+   c_ledger_name      CONSTANT VARCHAR2(30)  := 'Developers Diary Ledger';
+   c_user_source      CONSTANT VARCHAR2(25)  := 'Manual';      -- User JE Source name
+   c_user_category    CONSTANT VARCHAR2(25)  := 'Adjustment';  -- User JE Category name
+   c_currency         CONSTANT VARCHAR2(15)  := 'USD';             -- entered (foreign) currency
+   c_accounting_date  CONSTANT DATE          := TRUNC(SYSDATE);   -- must fall in an OPEN period
+   c_conv_type        CONSTANT VARCHAR2(30)  := 'Corporate';       -- user conversion type name, or 'User'
+   c_conv_date        CONSTANT DATE          := TRUNC(SYSDATE);   -- rate date
+   c_conv_rate        CONSTANT NUMBER        := NULL;             -- e.g. 280.50; required only for 'User'
+   c_batch_name       CONSTANT VARCHAR2(100) := 'FCJV-PLSQL-' || TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS');
+   c_journal_name     CONSTANT VARCHAR2(100) := 'USD JV Created from PL/SQL';
+   c_wait_for_import  CONSTANT BOOLEAN       := TRUE;
+
+   -- ------------------------------------------------------------------ --
+   -- Journal lines (simple in-memory table; replace with a cursor
+   -- over a staging table for real loads)
+   -- ------------------------------------------------------------------ --
+   TYPE t_line IS RECORD (
+      seg1 VARCHAR2(25), seg2 VARCHAR2(25), seg3 VARCHAR2(25),
+      seg4 VARCHAR2(25), seg5 VARCHAR2(25),seg6 VARCHAR2(25),seg7 VARCHAR2(25),seg8 VARCHAR2(25),
+      dr   NUMBER,       cr   NUMBER,
+      descr VARCHAR2(240)
+   );
+   TYPE t_lines IS TABLE OF t_line INDEX BY PLS_INTEGER;
+   l_lines t_lines;
+
+   -- ------------------------------------------------------------------ --
+   -- Working variables
+   -- ------------------------------------------------------------------ --
+   l_user_id          fnd_user.user_id%TYPE;
+   l_resp_id          fnd_responsibility.responsibility_id%TYPE;
+   l_resp_appl_id     fnd_responsibility.application_id%TYPE;
+   l_ledger_id        gl_ledgers.ledger_id%TYPE;
+   l_coa_id           gl_ledgers.chart_of_accounts_id%TYPE;
+   l_func_currency    gl_ledgers.currency_code%TYPE;   -- ledger currency (PKR)
+   l_conv_type_code   gl_daily_conversion_types.conversion_type%TYPE;
+   l_rate             NUMBER;
+   l_je_source        gl_je_sources.je_source_name%TYPE;
+   l_je_category      gl_je_categories.je_category_name%TYPE;
+   l_access_set_id    NUMBER;
+   l_group_id         NUMBER;
+   l_run_id           NUMBER;
+   l_request_id       NUMBER;
+   l_total_dr         NUMBER := 0;
+   l_total_cr         NUMBER := 0;
+
+   -- wait_for_request outputs
+   l_phase            VARCHAR2(80);
+   l_status           VARCHAR2(80);
+   l_dev_phase        VARCHAR2(30);
+   l_dev_status       VARCHAR2(30);
+   l_message          VARCHAR2(2000);
+   l_done             BOOLEAN;
+   l_err_count        NUMBER;
+
+   e_validation       EXCEPTION;
+BEGIN
+   -- ================================================================== --
+   -- 0. Build the voucher lines (must balance: total DR = total CR)
+   -- ================================================================== --
+   l_lines(1).seg1 := '01'; l_lines(1).seg2 := '01'; l_lines(1).seg3 := '00000';
+   l_lines(1).seg4 := '5000000004'; l_lines(1).seg5 := '01'; l_lines(1).seg6 :='00000';l_lines(1).seg7 :='00000';l_lines(1).seg8 :='00000';
+   l_lines(1).dr := 1000; l_lines(1).cr := NULL;
+   l_lines(1).descr := 'Office expense';
+
+
+   l_lines(2).seg1 := '01'; l_lines(2).seg2 := '01'; l_lines(2).seg3 := '00006';
+   l_lines(2).seg4 := '1000000001'; l_lines(2).seg5 := '01';l_lines(2).seg6 := '00000';l_lines(2).seg7 := '00000';l_lines(2).seg8 := '00000';
+   l_lines(2).dr := NULL; l_lines(2).cr := 1000;
+   l_lines(2).descr := 'Cash';
+
+   FOR i IN 1 .. l_lines.COUNT LOOP
+      l_total_dr := l_total_dr + NVL(l_lines(i).dr, 0);
+      l_total_cr := l_total_cr + NVL(l_lines(i).cr, 0);
+   END LOOP;
+
+   IF l_total_dr <> l_total_cr THEN
+      DBMS_OUTPUT.put_line('ERROR: Voucher not balanced. DR=' || l_total_dr || ' CR=' || l_total_cr);
+      RAISE e_validation;
+   END IF;
+
+   -- ================================================================== --
+   -- 1. Apps initialisation
+   -- ================================================================== --
+   SELECT user_id
+     INTO l_user_id
+     FROM fnd_user
+    WHERE user_name = c_user_name;
+
+   SELECT responsibility_id, application_id
+     INTO l_resp_id, l_resp_appl_id
+     FROM fnd_responsibility_tl
+    WHERE responsibility_name = c_resp_name
+      AND language = USERENV('LANG');
+
+   fnd_global.apps_initialize(user_id      => l_user_id,
+                              resp_id      => l_resp_id,
+                              resp_appl_id => l_resp_appl_id);
+
+   -- ================================================================== --
+   -- 2. Look-ups
+   -- ================================================================== --
+   SELECT ledger_id, chart_of_accounts_id, currency_code
+     INTO l_ledger_id, l_coa_id, l_func_currency
+     FROM gl_ledgers
+    WHERE name = c_ledger_name;
+
+   -- -------- Foreign currency validation --------
+   IF c_currency = l_func_currency THEN
+      DBMS_OUTPUT.put_line('NOTE: ' || c_currency || ' is the ledger currency - no conversion needed.');
+   ELSE
+      -- Internal code of the conversion type ('Corporate' -> e.g. '1000')
+      SELECT conversion_type
+        INTO l_conv_type_code
+        FROM gl_daily_conversion_types
+       WHERE user_conversion_type = c_conv_type;
+
+      IF c_conv_type = 'User' THEN
+         IF c_conv_rate IS NULL THEN
+            DBMS_OUTPUT.put_line('ERROR: Conversion type User needs c_conv_rate.');
+            RAISE e_validation;
+         END IF;
+         l_rate := c_conv_rate;
+      ELSE
+         BEGIN
+            SELECT conversion_rate
+              INTO l_rate
+              FROM gl_daily_rates
+             WHERE from_currency   = c_currency
+               AND to_currency     = l_func_currency
+               AND conversion_date = c_conv_date
+               AND conversion_type = l_conv_type_code;
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               DBMS_OUTPUT.put_line('ERROR: No ' || c_conv_type || ' rate ' || c_currency || ' -> '
+                                    || l_func_currency || ' for ' || TO_CHAR(c_conv_date, 'DD-MON-YYYY'));
+               RAISE e_validation;
+         END;
+      END IF;
+
+      DBMS_OUTPUT.put_line('Rate ' || c_currency || ' -> ' || l_func_currency || ' = ' || l_rate
+                           || '  (' || l_total_dr || ' ' || c_currency || ' = '
+                           || ROUND(l_total_dr * l_rate, 2) || ' ' || l_func_currency || ')');
+   END IF;
+
+   -- Internal source name is what GL_INTERFACE_CONTROL needs
+   SELECT je_source_name
+     INTO l_je_source
+     FROM gl_je_sources_tl
+    WHERE user_je_source_name = c_user_source
+      AND language = USERENV('LANG');
+
+   SELECT je_category_name
+     INTO l_je_category
+     FROM gl_je_categories_tl
+    WHERE user_je_category_name = c_user_category
+      AND language = USERENV('LANG');
+
+   -- Data access set from the GL responsibility profile
+   l_access_set_id := fnd_profile.value('GL_ACCESS_SET_ID');
+
+   -- Fallback: an access set with read/write (B) or full (F) access on the ledger
+   IF l_access_set_id IS NULL THEN
+      BEGIN
+         SELECT gas.access_set_id
+           INTO l_access_set_id
+           FROM gl_access_sets gas, gl_access_set_norm_assign na
+          WHERE gas.access_set_id = na.access_set_id
+            AND na.ledger_id      = l_ledger_id
+            AND na.access_privilege_code IN ('B', 'F')
+            AND ROWNUM = 1;
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            DBMS_OUTPUT.put_line('ERROR: No data access set with write access to ledger ' || l_ledger_id);
+            RAISE e_validation;
+      END;
+   END IF;
+
+   -- Unique group for this load
+   SELECT gl_interface_control_s.NEXTVAL INTO l_group_id FROM dual;
+
+   -- ================================================================== --
+   -- 3. Insert lines into GL_INTERFACE
+   -- ================================================================== --
+   FOR i IN 1 .. l_lines.COUNT LOOP
+      INSERT INTO gl_interface (
+         status,
+         ledger_id,
+         accounting_date,
+         currency_code,
+         date_created,
+         created_by,
+         actual_flag,
+         user_je_source_name,
+         user_je_category_name,
+         chart_of_accounts_id,
+         segment1, segment2, segment3, segment4, segment5,segment6,segment7,segment8,
+         entered_dr,                       -- USD amounts
+         entered_cr,
+         user_currency_conversion_type,    -- 'Corporate' / 'Spot' / 'User'
+         currency_conversion_date,
+         currency_conversion_rate,         -- only used for 'User'
+         accounted_dr,                     -- NULL: Journal Import calculates PKR
+         accounted_cr,
+         reference1,           -- Batch name
+         reference2,           -- Batch description
+         reference4,           -- Journal name
+         reference5,           -- Journal description
+         reference10,          -- Line description
+         group_id
+      ) VALUES (
+         'NEW',
+         l_ledger_id,
+         c_accounting_date,
+         c_currency,
+         SYSDATE,
+         l_user_id,
+         'A',                  -- A = Actual, B = Budget, E = Encumbrance
+         c_user_source,
+         c_user_category,
+         l_coa_id,
+         l_lines(i).seg1, l_lines(i).seg2, l_lines(i).seg3,
+         l_lines(i).seg4, l_lines(i).seg5,l_lines(i).seg6,l_lines(i).seg7,l_lines(i).seg8,
+         l_lines(i).dr,
+         l_lines(i).cr,
+         CASE WHEN c_currency <> l_func_currency THEN c_conv_type END,
+         CASE WHEN c_currency <> l_func_currency THEN c_conv_date END,
+         CASE WHEN c_currency <> l_func_currency AND c_conv_type = 'User' THEN c_conv_rate END,
+         NULL,
+         NULL,
+         c_batch_name,
+         c_batch_name || ' - loaded from PL/SQL',
+         c_journal_name,
+         c_journal_name || ' - ' || TO_CHAR(c_accounting_date, 'DD-MON-YYYY'),
+         l_lines(i).descr,
+         l_group_id
+      );
+   END LOOP;
+
+   DBMS_OUTPUT.put_line(l_lines.COUNT || ' line(s) inserted into GL_INTERFACE, GROUP_ID = ' || l_group_id);
+
+   -- ================================================================== --
+   -- 4. Register the run in GL_INTERFACE_CONTROL
+   -- ================================================================== --
+   SELECT gl_journal_import_s.NEXTVAL INTO l_run_id FROM dual;
+
+   INSERT INTO gl_interface_control (
+      je_source_name,
+      status,
+      interface_run_id,
+      group_id,
+      set_of_books_id,
+      packet_id
+   ) VALUES (
+      l_je_source,     -- internal source name
+      'S',
+      l_run_id,
+      l_group_id,
+      l_ledger_id,
+      NULL
+   );
+
+   -- Data must be committed before the concurrent program can see it
+   COMMIT;
+
+   -- ================================================================== --
+   -- 5. Submit Journal Import (GLLEZL)
+   -- ================================================================== --
+   l_request_id := fnd_request.submit_request(
+                      application => 'SQLGL',
+                      program     => 'GLLEZL',
+                      description => NULL,
+                      start_time  => NULL,
+                      sub_request => FALSE,
+                      argument1   => TO_CHAR(l_run_id),        -- Interface Run ID
+                      argument2   => TO_CHAR(l_access_set_id), -- Data Access Set ID
+                      argument3   => 'N',                      -- Post errors to suspense
+                      argument4   => NULL,                     -- Start date
+                      argument5   => NULL,                     -- End date
+                      argument6   => 'N',                      -- Create summary journals
+                      argument7   => 'N',                      -- Import DFF: N / W (with validation) / O (without)
+                      argument8   => 'Y'                       -- 12.2: 8th parameter, as passed by the Import form
+                   );
+   COMMIT;
+
+   IF l_request_id = 0 THEN
+      DBMS_OUTPUT.put_line('ERROR submitting Journal Import: ' || fnd_message.get);
+      RETURN;
+   END IF;
+
+   DBMS_OUTPUT.put_line('Journal Import submitted. Request ID = ' || l_request_id
+                        || ', Interface Run ID = ' || l_run_id);
+
+   -- ================================================================== --
+   -- 6. Optionally wait and report
+   -- ================================================================== --
+   IF c_wait_for_import THEN
+      l_done := fnd_concurrent.wait_for_request(
+                   request_id => l_request_id,
+                   interval   => 5,      -- seconds between checks
+                   max_wait   => 600,    -- give up after 10 minutes
+                   phase      => l_phase,
+                   status     => l_status,
+                   dev_phase  => l_dev_phase,
+                   dev_status => l_dev_status,
+                   message    => l_message);
+
+      DBMS_OUTPUT.put_line('Request ' || l_request_id || ' finished: '
+                           || l_dev_phase || ' / ' || l_dev_status);
+
+      -- Lines left in GL_INTERFACE for this group = errors
+      -- (successful lines are deleted by Journal Import)
+      SELECT COUNT(*)
+        INTO l_err_count
+        FROM gl_interface
+       WHERE group_id = l_group_id;
+
+      IF l_err_count = 0 AND l_dev_status = 'NORMAL' THEN
+         DBMS_OUTPUT.put_line('SUCCESS: Journal batch "' || c_batch_name
+                              || '" created in GL (status Unposted).');
+      ELSE
+         DBMS_OUTPUT.put_line('WARNING: ' || l_err_count || ' line(s) remain in GL_INTERFACE:');
+         FOR r IN (SELECT status, reference10, segment1 || '.' || segment2 || '.'
+                          || segment3 || '.' || segment4 || '.' || segment5 acct
+                     FROM gl_interface
+                    WHERE group_id = l_group_id) LOOP
+            DBMS_OUTPUT.put_line('  ' || r.status || '  ' || r.acct || '  ' || r.reference10);
+         END LOOP;
+         DBMS_OUTPUT.put_line('Check the Journal Import execution report for the error code meanings.');
+      END IF;
+   END IF;
+
+EXCEPTION
+   WHEN e_validation THEN
+      ROLLBACK;
+   WHEN NO_DATA_FOUND THEN
+      ROLLBACK;
+      DBMS_OUTPUT.put_line('ERROR: Setup value not found (user, responsibility, ledger, '
+                           || 'source or category). ' || SQLERRM);
+   WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.put_line('ERROR: ' || SQLERRM);
+      DBMS_OUTPUT.put_line(DBMS_UTILITY.format_error_backtrace);
+END;
+/
+
+/* ----------------------------------------------------------------------------
+   Verification queries (replace :batch_name)
+   ----------------------------------------------------------------------------
+SELECT b.name batch, h.name journal, h.status, h.period_name,
+       h.currency_code, h.currency_conversion_type, h.currency_conversion_rate,
+       l.je_line_num, gcc.concatenated_segments account,
+       l.entered_dr, l.entered_cr, l.accounted_dr, l.accounted_cr, l.description
+  FROM gl_je_batches b, gl_je_headers h, gl_je_lines l, gl_code_combinations_kfv gcc
+ WHERE b.je_batch_id = h.je_batch_id
+   AND h.je_header_id = l.je_header_id
+   AND l.code_combination_id = gcc.code_combination_id
+   AND b.name LIKE :batch_name || '%'
+ ORDER BY l.je_line_num;
+---------------------------------------------------------------------------- */
